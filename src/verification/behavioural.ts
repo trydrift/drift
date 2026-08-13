@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, setPriority } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import type { DriftConfig } from '../config/schema.js';
@@ -251,24 +251,34 @@ export async function runBehaviouralDifferential(options: {
 /**
  * Find `behavioural-worker.js` next to wherever this module actually lives.
  *
- * `import.meta.url`-relative resolution only works when this file ends up on
- * disk as `dist/verification/behavioural.js`, i.e. the unbundled CLI build.
- * The Action and the VS Code extension both bundle this module into one CJS
- * file (`action/index.cjs`, `extension/dist/extension.js`), at which point
- * `import.meta.url` is esbuild's shim for CJS output — an empty object, not a
- * real URL — and resolving a relative URL against `undefined` throws before
- * the worker is ever spawned. Those bundles ship `behavioural-worker.js`
- * copied next to the bundle output (see `scripts/build-action.mjs` and
- * `extension/esbuild.mjs`), so resolving relative to `__dirname` finds it
- * there. `__dirname` only exists in a CJS module — a plain `typeof` check is
- * enough to tell which situation this is, and evaluates safely in an ESM
- * module without throwing (unlike referencing the identifier directly).
+ * `import.meta.url`-relative resolution would normally be the ESM answer when
+ * this file ends up on disk as `dist/verification/behavioural.js`, i.e. the
+ * unbundled CLI build. The Action and the VS Code extension both bundle this
+ * module into one CJS file (`action/index.cjs`, `extension/dist/extension.js`),
+ * though, and esbuild warns on any literal `import.meta` while producing CJS.
+ *
+ * Those CJS bundles ship `behavioural-worker.js` copied next to the bundle
+ * output (see `scripts/build-action.mjs` and `extension/esbuild.mjs`), so
+ * resolving relative to `__dirname` finds it there. `__dirname` only exists in
+ * a CJS module; for unbundled ESM, derive this module's file URL from the stack
+ * frame instead so CJS bundlers never have to parse `import.meta`.
  */
 async function resolveWorkerPath(): Promise<string> {
   if (typeof __dirname !== 'undefined') {
     return join(__dirname, 'behavioural-worker.js');
   }
-  return fileURLToPath(new URL('./behavioural-worker.js', import.meta.url));
+  return join(esmModuleDir(), 'behavioural-worker.js');
+}
+
+function esmModuleDir(): string {
+  const stack = new Error().stack ?? '';
+  const frame = stack.split('\n').find((line) => line.includes('file://'));
+  const match = frame?.match(/(file:\/\/\S+?)(?::\d+:\d+)?\)?$/);
+  const moduleUrl = match?.[1];
+  if (!moduleUrl) {
+    throw new Error('Could not resolve behavioural-worker.js from ESM module location.');
+  }
+  return dirname(fileURLToPath(moduleUrl));
 }
 
 async function runWorker(
