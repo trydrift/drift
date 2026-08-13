@@ -154,8 +154,21 @@ async function createLinkedBranch(
   );
 }
 
+/**
+ * A body that fits comfortably in a GraphQL `createIssue` call can still be
+ * too long once URL-encoded into a query string — GitHub's `issues/new`
+ * page silently drops the prefill (surfacing as "link not found" once the
+ * browser opens it) well before it would hit any encoded-length limit on
+ * the body alone. Trimmed further here, specifically for this fallback.
+ */
+const MAX_PREFILL_BODY_CHARS = 4000;
+
 function newIssueUrl(slug: string, content: { title: string; body: string; labels: string[] }): string {
-  const params = new URLSearchParams({ title: content.title, body: content.body });
+  const body =
+    content.body.length > MAX_PREFILL_BODY_CHARS
+      ? `${content.body.slice(0, MAX_PREFILL_BODY_CHARS)}…\n\n(truncated for this prefilled link — see the full report for details)`
+      : content.body;
+  const params = new URLSearchParams({ title: content.title, body });
   if (content.labels.length) params.set('labels', content.labels.join(','));
   return `https://github.com/${slug}/issues/new?${params.toString()}`;
 }

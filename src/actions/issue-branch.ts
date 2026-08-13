@@ -72,6 +72,69 @@ function slugify(value: string): string {
     .slice(0, 60);
 }
 
+/**
+ * GitHub's `createIssue` GraphQL mutation rejects a body over 65536
+ * characters outright — no truncation, just a hard failure — and the
+ * `gh`-not-available fallback stuffs the same body into an `issues/new`
+ * query string, which breaks long before that on URL-length limits. Capped
+ * well under both so a package-scope target with dozens of changes degrades
+ * to "some changes omitted" instead of failing to file anything at all.
+ */
+const MAX_BODY_CHARS = 8000;
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function plural(count: number, singular: string, pluralForm: string): string {
+  return count === 1 ? singular : pluralForm;
+}
+
+/**
+ * Wraps every backtick-quoted symbol name in `text` with a markdown link to
+ * `url`, mirroring the same helper in `report/sarif.ts` — the evidence for a
+ * claim about a symbol belongs right next to it, not off in a separate
+ * "sources" section nobody clicks through to.
+ */
+function linkSymbols(text: string, url: string | undefined): string {
+  if (!url) return text;
+  return text.replace(/`([^`]+)`/g, (_match, symbol: string) => `[\`${symbol}\`](${url})`);
+}
+
+/**
+ * GitHub's markdown reads an unescaped `<T>` inside a code span as an
+ * unrecognised HTML tag rather than literal text — the same escaping
+ * `report/sarif.ts` applies to before/after declaration diffs.
+ */
+function escapeForCodeSpan(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * One change's worth of issue body, in the same voice as a code-scanning
+ * alert (`report/sarif.ts`'s `buildBreakingBlock`): a linked summary,
+ * inline-code before/after rather than a fenced block, and remediation
+ * capped at a sentence or two — not the full diff and rationale verbatim,
+ * which is what let a handful of changes blow past GitHub's body limit.
+ */
+function changeSection(change: BreakingChange): string {
+  const lines = [`**${linkSymbols(change.summary, change.sourceUrl)}**`];
+
+  if (change.before && change.after && change.before !== change.after) {
+    lines.push(
+      '',
+      `- \`${escapeForCodeSpan(truncate(change.before, 300))}\``,
+      `+ \`${escapeForCodeSpan(truncate(change.after, 300))}\``,
+    );
+  }
+
+  lines.push('', truncate(change.remediation, 400));
+
+  if (change.sourceUrl) lines.push('', `Source: ${change.sourceUrl}`);
+
+  return lines.join('\n');
+}
+
 /** Deterministic branch name for a target, safe as a git ref component. */
 export function branchNameFor(target: IssueBranchTarget): string {
   if (target.changes.length === 1) {
@@ -90,20 +153,35 @@ export function buildIssueContent(target: IssueBranchTarget, linkedBranch?: stri
       ? `Drift: ${target.dependency} — ${target.changes[0]!.summary}`
       : `Drift: ${target.dependency} — ${target.changes.length} breaking changes`;
 
-  const sections = target.changes.map((change) => {
-    const lines = [`### ${change.summary}`, '', change.remediation];
-    if (change.before || change.after) {
-      lines.push('', '```diff', change.before ? `- ${change.before}` : '', change.after ? `+ ${change.after}` : '', '```');
-    }
-    return lines.filter((line) => line !== '').join('\n');
-  });
+  const intro = `Drift flagged ${target.changes.length === 1 ? 'a breaking change' : `${target.changes.length} breaking changes`} in **${target.dependency}**.`;
+  const trailer = [linkedBranch ? `Tracking branch: \`${linkedBranch}\`` : undefined, `<!-- ${issueMarker(target)} -->`]
+    .filter((line): line is string => line !== undefined)
+    .join('\n\n');
 
-  const bodyParts = [
-    `Drift flagged ${target.changes.length === 1 ? 'a breaking change' : `${target.changes.length} breaking changes`} in **${target.dependency}**.`,
-    ...sections,
-  ];
-  if (linkedBranch) bodyParts.push(`Tracking branch: \`${linkedBranch}\``);
-  bodyParts.push(`<!-- ${issueMarker(target)} -->`);
+  // Fold in sections until the next one would breach the budget, then note
+  // how many were left out rather than let the whole issue fail to file —
+  // reserving room for `trailer`, which must survive (it carries the dedup
+  // marker every future run depends on) even when every change doesn't.
+  const budget = MAX_BODY_CHARS - intro.length - trailer.length - 20;
+  const included: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (const change of target.changes) {
+    const section = changeSection(change);
+    const cost = section.length + 4;
+    if (used + cost > budget && included.length > 0) {
+      omitted++;
+      continue;
+    }
+    included.push(section);
+    used += cost;
+  }
+
+  const bodyParts = [intro, ...included];
+  if (omitted > 0) {
+    bodyParts.push(`${omitted} more ${plural(omitted, 'change', 'changes')} not shown — see the full report for details.`);
+  }
+  bodyParts.push(trailer);
 
   return {
     title,
