@@ -162,35 +162,37 @@ export function watchCodeTheme(): vscode.Disposable {
  * warming up or the language is unknown, so a caller never has to check.
  */
 export function highlightCode(code: string, lang: string = 'typescript'): string {
-  const grammar = loaded.has(lang) ? lang : loaded.has('typescript') ? 'typescript' : null;
-  if (!highlighter || !grammar) return escapeHtml(code);
+  return escapeHtml(code);
 
-  try {
-    const { tokens } = highlighter.codeToTokens(code, { lang: grammar, theme: THEME_NAME });
-    return tokens
-      .map((line) =>
-        line
-          .map((token) => {
-            const style = [
-              token.color ? `color:${token.color}` : '',
-              // Shiki's FontStyle bitmask: 1 italic, 2 bold, 4 underline.
-              typeof token.fontStyle === 'number' && token.fontStyle & 1 ? 'font-style:italic' : '',
-              typeof token.fontStyle === 'number' && token.fontStyle & 2 ? 'font-weight:bold' : '',
-              typeof token.fontStyle === 'number' && token.fontStyle & 4
-                ? 'text-decoration:underline'
-                : '',
-            ]
-              .filter(Boolean)
-              .join(';');
-            const text = escapeHtml(token.content);
-            return style ? `<span style="${style}">${text}</span>` : text;
-          })
-          .join(''),
-      )
-      .join('\n');
-  } catch {
-    return escapeHtml(code);
-  }
+  // const grammar = loaded.has(lang) ? lang : loaded.has('typescript') ? 'typescript' : null;
+  // if (!highlighter || !grammar) return escapeHtml(code);
+
+  // try {
+  //   const { tokens } = highlighter.codeToTokens(code, { lang: grammar, theme: THEME_NAME });
+  //   return tokens
+  //     .map((line) =>
+  //       line
+  //         .map((token) => {
+  //           const style = [
+  //             token.color ? `color:${token.color}` : '',
+  //             // Shiki's FontStyle bitmask: 1 italic, 2 bold, 4 underline.
+  //             typeof token.fontStyle === 'number' && token.fontStyle & 1 ? 'font-style:italic' : '',
+  //             typeof token.fontStyle === 'number' && token.fontStyle & 2 ? 'font-weight:bold' : '',
+  //             typeof token.fontStyle === 'number' && token.fontStyle & 4
+  //               ? 'text-decoration:underline'
+  //               : '',
+  //           ]
+  //             .filter(Boolean)
+  //             .join(';');
+  //           const text = escapeHtml(token.content);
+  //           return style ? `<span style="${style}">${text}</span>` : text;
+  //         })
+  //         .join(''),
+  //     )
+  //     .join('\n');
+  // } catch {
+  //   return escapeHtml(code);
+  // }
 }
 
 /**
