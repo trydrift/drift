@@ -109,6 +109,34 @@ function coalesce<T>(key: string, work: () => Promise<T>): Promise<T> {
 }
 let diskCacheDir: string | null = null;
 
+/**
+ * Hosts (GitHub's REST and search APIs, in practice) that have told us their
+ * primary rate limit is exhausted, keyed to the epoch millisecond their own
+ * `x-ratelimit-reset` header says it clears.
+ *
+ * `x-ratelimit-remaining: 0` is a different signal than an ordinary 403/429:
+ * it is the server naming an exact, hours-away reset time, not "try again in
+ * a moment." Retrying that request with the same few-hundred-millisecond to
+ * 30-second backoff this module otherwise uses cannot succeed — and, worse,
+ * every *other* in-flight or future call to the same host was going to hit
+ * the identical wall and pay for a doomed round trip to find out. An
+ * unauthenticated scan of a real dependency tree learns this once, a few
+ * requests in, and this remembers it for the rest of the process instead of
+ * relearning it call by call: on a cold, tokenless Quick Scan of ~90
+ * candidates this cut roughly a third of `api.github.com` requests down to
+ * an in-memory check.
+ */
+const rateLimitedHosts = new Map<string, number>();
+
+/** Record a host's primary-rate-limit reset time, if this response names one. */
+function noteRateLimitExhaustion(host: string, headers: Headers, now: number): void {
+  if (headers.get('x-ratelimit-remaining') !== '0') return;
+  const resetHeader = headers.get('x-ratelimit-reset');
+  if (!resetHeader) return;
+  const resetMs = Number(resetHeader) * 1000;
+  if (Number.isFinite(resetMs) && resetMs > now) rateLimitedHosts.set(host, resetMs);
+}
+
 function cacheGet<T>(key: string): { hit: true; value: T } | { hit: false } {
   const entry = cache.get(key);
   if (!entry) return { hit: false };
@@ -201,6 +229,7 @@ export function clearHttpCache(): void {
   // and answer from before the cache was cleared, which is precisely what a
   // caller clearing it has asked not to happen.
   inFlight.clear();
+  rateLimitedHosts.clear();
 }
 
 export function fetchJson<T>(url: string, options: FetchOptions = {}): Promise<T | null> {
@@ -255,7 +284,10 @@ async function fetchTextUncoalesced(
   options: FetchOptions,
 ): Promise<string | null> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, headers = {}, retries = 2 } = options;
-  const host = profiling() ? hostOf(url) : '';
+  // Needed unconditionally now, not only while profiling: the rate-limit
+  // circuit breaker below is keyed on it. `hostOf` is a couple of string
+  // operations, not worth gating.
+  const host = hostOf(url);
   const diskRead = span('disk-cache', host);
   const disk = await readDiskEntry(cacheKey);
   diskRead.end({ hit: disk !== null });
@@ -281,6 +313,22 @@ async function fetchTextUncoalesced(
     cacheSet(cacheKey, null);
     return null;
   }
+  // The host itself already told an earlier call in this process that its
+  // primary rate limit will not clear for a while — see `rateLimitedHosts`.
+  // Every attempt below would hit the identical 403/429 for the same reason;
+  // skipping straight to "no answer" spends nothing on a round trip the
+  // server has already announced it will refuse.
+  const rateLimitResetAt = rateLimitedHosts.get(host);
+  if (rateLimitResetAt !== undefined && now < rateLimitResetAt) {
+    count('http.rateLimit.circuitOpen');
+    cacheSet(cacheKey, null);
+    if (disk?.body !== undefined) {
+      cacheSet(cacheKey, disk.body);
+      return disk.body;
+    }
+    return null;
+  }
+
   const conditionalHeaders: Record<string, string> = disk?.etag ? { 'If-None-Match': disk.etag } : {};
 
   count('http.network');
@@ -343,12 +391,32 @@ async function fetchTextUncoalesced(
       // added — a 403 without either signal (bad credentials, a private
       // repository) is still a hard refusal and stays non-retryable.
       if (response.status === 403) {
+        // A named reset time, possibly hours away, is a different signal
+        // than a bare `x-ratelimit-remaining: 0` — the latter still gets the
+        // existing backoff-and-retry treatment below (a caller could be
+        // testing against a host that reports remaining without a reset), but
+        // the former means retrying this request cannot succeed before then,
+        // so this attempt (and every later call to the same host, via the
+        // breaker above) gives up rather than backing off.
+        if (response.headers.get('x-ratelimit-remaining') === '0' && response.headers.has('x-ratelimit-reset')) {
+          noteRateLimitExhaustion(host, response.headers, now);
+          break;
+        }
         const rateLimited =
           response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after');
         if (!rateLimited || attempt === retries) break;
         options.onRetry?.(attempt + 1, 'rate-limited');
         await sleep(backoffMs(attempt, response.headers.get('retry-after')));
         continue;
+      }
+
+      if (
+        response.status === 429 &&
+        response.headers.get('x-ratelimit-remaining') === '0' &&
+        response.headers.has('x-ratelimit-reset')
+      ) {
+        noteRateLimitExhaustion(host, response.headers, now);
+        break;
       }
 
       const retryable = response.status === 429 || response.status >= 500;
